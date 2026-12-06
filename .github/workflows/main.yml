@@ -1,0 +1,574 @@
+name: Build VectorLab APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create Flutter project and write app source
+        run: |
+          flutter create --org com.vectorlab --project-name vectorlab --platforms=android app
+          rm -f app/test/widget_test.dart
+          cat > app/lib/main.dart << 'EOF'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+
+          const bw = 800.0, bh = 1000.0;
+          const pal = <int?>[null, 0xFF000000, 0xFFFFFFFF, 0xFFE53935, 0xFFFB8C00, 0xFFFDD835, 0xFF43A047, 0xFF1E88E5, 0xFF8E24AA, 0xFF6D4C41];
+          final tools = <String, IconData>{
+            'select': Icons.near_me,
+            'direct': Icons.call_made,
+            'pen': Icons.edit,
+            'rect': Icons.crop_square,
+            'ellipse': Icons.circle_outlined,
+            'line': Icons.horizontal_rule,
+            'hand': Icons.pan_tool,
+          };
+
+          void main() => runApp(MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData.dark(useMaterial3: true),
+              home: const Editor()));
+
+          class A {
+            double x, y, hx, hy;
+            A(this.x, this.y, [this.hx = 0, this.hy = 0]);
+            A c() => A(x, y, hx, hy);
+          }
+
+          class Obj {
+            String kind, name;
+            Offset a, b;
+            List<A> pts;
+            bool closed, vis;
+            int? fill, stroke;
+            double w;
+            Obj(this.kind, this.name,
+                {this.a = Offset.zero, this.b = Offset.zero, List<A>? pts, this.closed = false, this.vis = true, this.fill, this.stroke, this.w = 2})
+                : pts = pts ?? [];
+
+            Obj c() => Obj(kind, name, a: a, b: b, pts: pts.map((e) => e.c()).toList(), closed: closed, vis: vis, fill: fill, stroke: stroke, w: w);
+
+            static void _seg(Path p, A s, A e) => p.cubicTo(s.x + s.hx, s.y + s.hy, e.x - e.hx, e.y - e.hy, e.x, e.y);
+
+            Path path() {
+              final p = Path();
+              if (kind == 'rect') {
+                p.addRect(Rect.fromPoints(a, b));
+              } else if (kind == 'ellipse') {
+                p.addOval(Rect.fromPoints(a, b));
+              } else if (kind == 'line') {
+                p.moveTo(a.dx, a.dy);
+                p.lineTo(b.dx, b.dy);
+              } else if (pts.isNotEmpty) {
+                p.moveTo(pts[0].x, pts[0].y);
+                for (var i = 1; i < pts.length; i++) {
+                  _seg(p, pts[i - 1], pts[i]);
+                }
+                if (closed && pts.length > 1) {
+                  _seg(p, pts.last, pts[0]);
+                  p.close();
+                }
+              }
+              return p;
+            }
+
+            String svg() {
+              String col(int? v) => v == null ? 'none' : '#' + (v & 0xFFFFFF).toRadixString(16).padLeft(6, '0');
+              final st = 'fill="' + col(fill) + '" stroke="' + col(stroke) + '" stroke-width="$w"';
+              final r = Rect.fromPoints(a, b);
+              if (kind == 'rect') return '<rect x="${r.left}" y="${r.top}" width="${r.width}" height="${r.height}" $st/>';
+              if (kind == 'ellipse') return '<ellipse cx="${r.center.dx}" cy="${r.center.dy}" rx="${r.width / 2}" ry="${r.height / 2}" $st/>';
+              if (kind == 'line') return '<line x1="${a.dx}" y1="${a.dy}" x2="${b.dx}" y2="${b.dy}" $st stroke-linecap="round"/>';
+              if (pts.isEmpty) return '';
+              String cu(A s, A e) => ' C${s.x + s.hx} ${s.y + s.hy} ${e.x - e.hx} ${e.y - e.hy} ${e.x} ${e.y}';
+              var dd = 'M${pts[0].x} ${pts[0].y}';
+              for (var i = 1; i < pts.length; i++) {
+                dd += cu(pts[i - 1], pts[i]);
+              }
+              if (closed && pts.length > 1) dd += cu(pts.last, pts[0]) + ' Z';
+              return '<path d="$dd" $st stroke-linejoin="round"/>';
+            }
+          }
+
+          class Painter extends CustomPainter {
+            final List<Obj> objs;
+            final Obj? tmp, sel;
+            final double z;
+            final Offset off;
+            Painter(this.objs, this.tmp, this.sel, this.z, this.off);
+
+            @override
+            void paint(Canvas c, Size s) {
+              c.translate(off.dx, off.dy);
+              c.scale(z);
+              final board = Rect.fromLTWH(0, 0, bw, bh);
+              c.drawRect(board.shift(const Offset(4, 4)), Paint()..color = const Color(0x55000000));
+              c.drawRect(board, Paint()..color = Colors.white);
+              for (final o in [...objs, if (tmp != null) tmp!]) {
+                if (!o.vis) continue;
+                final p = o.path();
+                if (o.fill != null) c.drawPath(p, Paint()..color = Color(o.fill!));
+                if (o.stroke != null) {
+                  c.drawPath(
+                      p,
+                      Paint()
+                        ..color = Color(o.stroke!)
+                        ..style = PaintingStyle.stroke
+                        ..strokeWidth = o.w
+                        ..strokeJoin = StrokeJoin.round
+                        ..strokeCap = StrokeCap.round);
+                }
+              }
+              final s0 = sel;
+              if (s0 != null && s0.vis) {
+                final ln = Paint()
+                  ..color = const Color(0xFF2196F3)
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = 1 / z;
+                c.drawRect(s0.path().getBounds(), ln);
+                final k = 4 / z;
+                for (final a in s0.pts) {
+                  final o = Offset(a.x, a.y);
+                  if (a.hx != 0 || a.hy != 0) {
+                    final h1 = o + Offset(a.hx, a.hy), h2 = o - Offset(a.hx, a.hy);
+                    c.drawLine(h2, h1, ln);
+                    c.drawCircle(h1, k, ln);
+                    c.drawCircle(h2, k, ln);
+                  }
+                  final r = Rect.fromCenter(center: o, width: 2 * k, height: 2 * k);
+                  c.drawRect(r, Paint()..color = Colors.white);
+                  c.drawRect(r, ln);
+                }
+              }
+            }
+
+            @override
+            bool shouldRepaint(covariant CustomPainter old) => true;
+          }
+
+          class Editor extends StatefulWidget {
+            const Editor({super.key});
+            @override
+            State<Editor> createState() => _EditorState();
+          }
+
+          class _EditorState extends State<Editor> {
+            List<Obj> objs = [];
+            final undo = <List<Obj>>[], redo = <List<Obj>>[];
+            final ptrs = <int, Offset>{};
+            String tool = 'pen';
+            int? fill = 0xFF4FC3F7, stroke = 0xFF000000;
+            double w = 2, zoom = 0.45, pz = 1, pd = 1;
+            Offset off = const Offset(8, 8), po = Offset.zero, pf = Offset.zero;
+            bool editFill = true, active = false, drag = false, pushed = false;
+            Obj? sel, tmp, cur;
+            A? dA;
+            int mode = 0, n = 0;
+
+            Offset d(Offset p) => (p - off) / zoom;
+            List<Obj> snap() => objs.map((o) => o.c()).toList();
+
+            void push() {
+              undo.add(snap());
+              if (undo.length > 60) undo.removeAt(0);
+              redo.clear();
+            }
+
+            void doUndo() => setState(() {
+                  redo.add(snap());
+                  objs = undo.removeLast();
+                  sel = cur = tmp = null;
+                });
+
+            void doRedo() => setState(() {
+                  undo.add(snap());
+                  objs = redo.removeLast();
+                  sel = cur = tmp = null;
+                });
+
+            void pick(Offset p) {
+              sel = null;
+              for (final o in objs.reversed) {
+                if (o.vis && o.path().getBounds().inflate(10 / zoom).contains(p)) {
+                  sel = o;
+                  break;
+                }
+              }
+              drag = sel != null;
+              pushed = false;
+            }
+
+            void shift(Obj o, Offset dl) {
+              o.a += dl;
+              o.b += dl;
+              for (final p in o.pts) {
+                p.x += dl.dx;
+                p.y += dl.dy;
+              }
+            }
+
+            void mv(Obj o, int dir) {
+              final i = objs.indexOf(o), j = i + dir;
+              if (i < 0 || j < 0 || j >= objs.length) return;
+              objs.removeAt(i);
+              objs.insert(j, o);
+            }
+
+            void down(PointerDownEvent e) {
+              ptrs[e.pointer] = e.localPosition;
+              if (ptrs.length == 2) {
+                final v = ptrs.values.toList();
+                final dist = (v[0] - v[1]).distance;
+                pz = zoom;
+                po = off;
+                pf = (v[0] + v[1]) / 2;
+                pd = dist < 1.0 ? 1.0 : dist;
+                tmp = null;
+                active = false;
+                drag = false;
+                dA = null;
+                setState(() {});
+                return;
+              }
+              if (ptrs.length > 2) return;
+              final p = d(e.localPosition);
+              active = true;
+              dA = null;
+              drag = false;
+              setState(() {
+                switch (tool) {
+                  case 'rect':
+                  case 'ellipse':
+                  case 'line':
+                    tmp = Obj(tool, '', a: p, b: p, fill: tool == 'line' ? null : fill, stroke: stroke, w: w);
+                    break;
+                  case 'pen':
+                    {
+                      final c0 = cur;
+                      if (c0 != null && c0.pts.length > 2 && (p - Offset(c0.pts[0].x, c0.pts[0].y)).distance < 14 / zoom) {
+                        c0.closed = true;
+                        cur = null;
+                      } else {
+                        if (c0 == null) {
+                          push();
+                          cur = Obj('path', 'Path ${++n}', fill: fill, stroke: stroke, w: w);
+                          objs.add(cur!);
+                        }
+                        cur!.pts.add(A(p.dx, p.dy));
+                      }
+                      sel = cur ?? sel;
+                      break;
+                    }
+                  case 'select':
+                    pick(p);
+                    break;
+                  case 'direct':
+                    {
+                      final s = sel;
+                      if (s != null && s.kind == 'path') {
+                        final r = 16 / zoom;
+                        for (final a in s.pts) {
+                          final o = Offset(a.x, a.y), h = Offset(a.hx, a.hy);
+                          if ((p - o).distance < r) {
+                            dA = a;
+                            mode = 0;
+                          } else if (h != Offset.zero && (p - (o + h)).distance < r) {
+                            dA = a;
+                            mode = 1;
+                          } else if (h != Offset.zero && (p - (o - h)).distance < r) {
+                            dA = a;
+                            mode = 2;
+                          }
+                          if (dA != null) break;
+                        }
+                      }
+                      if (dA == null) {
+                        pick(p);
+                      } else {
+                        pushed = false;
+                      }
+                      break;
+                    }
+                }
+              });
+            }
+
+            void move(PointerMoveEvent e) {
+              if (!ptrs.containsKey(e.pointer)) return;
+              ptrs[e.pointer] = e.localPosition;
+              if (ptrs.length == 2) {
+                final v = ptrs.values.toList();
+                final f = (v[0] + v[1]) / 2, dist = (v[0] - v[1]).distance;
+                setState(() {
+                  zoom = (pz * dist / pd).clamp(0.15, 10.0).toDouble();
+                  off = f - (pf - po) / pz * zoom;
+                });
+                return;
+              }
+              if (!active) return;
+              final p = d(e.localPosition), dl = e.localDelta / zoom;
+              setState(() {
+                switch (tool) {
+                  case 'hand':
+                    off += e.localDelta;
+                    break;
+                  case 'rect':
+                  case 'ellipse':
+                  case 'line':
+                    tmp?.b = p;
+                    break;
+                  case 'pen':
+                    {
+                      final c0 = cur;
+                      if (c0 != null && c0.pts.isNotEmpty) {
+                        final a = c0.pts.last;
+                        if ((p - Offset(a.x, a.y)).distance > 4 / zoom) {
+                          a.hx = p.dx - a.x;
+                          a.hy = p.dy - a.y;
+                        }
+                      }
+                      break;
+                    }
+                  case 'select':
+                  case 'direct':
+                    {
+                      final s = sel;
+                      if (s == null) break;
+                      final a = dA;
+                      if (a != null) {
+                        if (!pushed) {
+                          push();
+                          pushed = true;
+                        }
+                        if (mode == 0) {
+                          a.x += dl.dx;
+                          a.y += dl.dy;
+                        } else if (mode == 1) {
+                          a.hx = p.dx - a.x;
+                          a.hy = p.dy - a.y;
+                        } else {
+                          a.hx = a.x - p.dx;
+                          a.hy = a.y - p.dy;
+                        }
+                      } else if (drag) {
+                        if (!pushed) {
+                          push();
+                          pushed = true;
+                        }
+                        shift(s, dl);
+                      }
+                      break;
+                    }
+                }
+              });
+            }
+
+            void up(PointerEvent e) {
+              ptrs.remove(e.pointer);
+              final t = tmp;
+              if (t != null && (t.b - t.a).distance > 3) {
+                push();
+                t.name = '${t.kind} ${++n}';
+                objs.add(t);
+                sel = t;
+              }
+              setState(() {
+                tmp = null;
+                active = false;
+                drag = false;
+                dA = null;
+              });
+            }
+
+            void setTool(String t) => setState(() {
+                  tool = t;
+                  cur = null;
+                });
+
+            void setColor(int? c) => setState(() {
+                  final s = sel;
+                  if (s != null) push();
+                  if (editFill) {
+                    fill = c;
+                    s?.fill = c;
+                  } else {
+                    stroke = c;
+                    s?.stroke = c;
+                  }
+                });
+
+            String svg() {
+              final body = objs.where((o) => o.vis).map((o) => o.svg()).join('\n');
+              return '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000">\n<rect width="800" height="1000" fill="#ffffff"/>\n$body\n</svg>';
+            }
+
+            void layers() {
+              showModalBottomSheet(
+                context: context,
+                builder: (_) => StatefulBuilder(builder: (ctx, set) {
+                  void act(VoidCallback f) {
+                    push();
+                    setState(f);
+                    set(() {});
+                  }
+
+                  return ListView(children: [
+                    for (final o in objs.reversed)
+                      ListTile(
+                        dense: true,
+                        selected: o == sel,
+                        title: Text(o.name),
+                        leading: IconButton(
+                            icon: Icon(o.vis ? Icons.visibility : Icons.visibility_off),
+                            onPressed: () => act(() => o.vis = !o.vis)),
+                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                          IconButton(icon: const Icon(Icons.arrow_upward), onPressed: () => act(() => mv(o, 1))),
+                          IconButton(icon: const Icon(Icons.arrow_downward), onPressed: () => act(() => mv(o, -1))),
+                          IconButton(
+                              icon: const Icon(Icons.delete),
+                              onPressed: () => act(() {
+                                    objs.remove(o);
+                                    if (sel == o) sel = null;
+                                    if (cur == o) cur = null;
+                                  })),
+                        ]),
+                        onTap: () {
+                          setState(() => sel = o);
+                          set(() {});
+                        },
+                      ),
+                    if (objs.isEmpty) const ListTile(title: Text('No layers yet')),
+                  ]);
+                }),
+              );
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final primary = Theme.of(context).colorScheme.primary;
+              return Scaffold(
+                appBar: AppBar(
+                  toolbarHeight: 44,
+                  title: const Text('VectorLab', style: TextStyle(fontSize: 15)),
+                  actions: [
+                    IconButton(icon: const Icon(Icons.undo), onPressed: undo.isEmpty ? null : doUndo),
+                    IconButton(icon: const Icon(Icons.redo), onPressed: redo.isEmpty ? null : doRedo),
+                    IconButton(icon: const Icon(Icons.layers), onPressed: layers),
+                    IconButton(
+                      icon: const Icon(Icons.ios_share),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: svg()));
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('SVG copied to clipboard')));
+                      },
+                    ),
+                  ],
+                ),
+                body: Row(children: [
+                  Container(
+                    width: 48,
+                    color: const Color(0xFF2B2B2B),
+                    child: ListView(children: [
+                      for (final t in tools.entries)
+                        IconButton(
+                            icon: Icon(t.value, color: tool == t.key ? primary : Colors.white70),
+                            onPressed: () => setTool(t.key)),
+                      const Divider(),
+                      IconButton(
+                          icon: const Icon(Icons.zoom_in),
+                          onPressed: () => setState(() => zoom = (zoom * 1.25).clamp(0.15, 10.0).toDouble())),
+                      IconButton(
+                          icon: const Icon(Icons.zoom_out),
+                          onPressed: () => setState(() => zoom = (zoom / 1.25).clamp(0.15, 10.0).toDouble())),
+                    ]),
+                  ),
+                  Expanded(
+                    child: ClipRect(
+                      child: Listener(
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: down,
+                        onPointerMove: move,
+                        onPointerUp: up,
+                        onPointerCancel: up,
+                        child: Container(
+                          color: const Color(0xFF535353),
+                          child: CustomPaint(painter: Painter(objs, tmp, sel, zoom, off), size: Size.infinite),
+                        ),
+                      ),
+                    ),
+                  ),
+                ]),
+                bottomNavigationBar: Container(
+                  color: const Color(0xFF2B2B2B),
+                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+                  child: SafeArea(
+                    top: false,
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      Row(children: [
+                        ChoiceChip(label: const Text('Fill'), selected: editFill, onSelected: (_) => setState(() => editFill = true)),
+                        const SizedBox(width: 6),
+                        ChoiceChip(label: const Text('Stroke'), selected: !editFill, onSelected: (_) => setState(() => editFill = false)),
+                        Expanded(
+                          child: Slider(
+                            value: w,
+                            min: 0.5,
+                            max: 30,
+                            onChangeStart: (_) {
+                              if (sel != null) push();
+                            },
+                            onChanged: (v) => setState(() {
+                              w = v;
+                              sel?.w = v;
+                            }),
+                          ),
+                        ),
+                        Text(w.toStringAsFixed(1)),
+                      ]),
+                      SizedBox(
+                        height: 34,
+                        child: ListView(scrollDirection: Axis.horizontal, children: [
+                          for (final c in pal)
+                            GestureDetector(
+                              onTap: () => setColor(c),
+                              child: Container(
+                                width: 30,
+                                height: 30,
+                                margin: const EdgeInsets.only(right: 8),
+                                decoration: BoxDecoration(
+                                    color: c == null ? null : Color(c), shape: BoxShape.circle, border: Border.all(color: Colors.white54)),
+                                child: c == null ? const Icon(Icons.block, size: 18, color: Colors.red) : null,
+                              ),
+                            ),
+                        ]),
+                      ),
+                    ]),
+                  ),
+                ),
+              );
+            }
+          }
+          EOF
+
+      - name: Build APK
+        working-directory: app
+        run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vectorlab-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
